@@ -1,0 +1,16 @@
+# Compiled binaries / test artifacts
+/predikv
+/predikv.exe
+*.exe
+*.test
+*.out
+
+# Go workspace files (local-only)
+go.work
+go.work.sum
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
