@@ -22,12 +22,13 @@ type Server struct {
 	store *store.Store
 }
 
-// New builds a Server that will listen on addr (e.g. ":6380"). The store is
-// created here so its lifetime matches the server's.
-func New(addr string) *Server {
+// New builds a Server that will listen on addr (e.g. ":6380") with a store of
+// the given capacity (0 == unbounded). The store is created here so its
+// lifetime matches the server's.
+func New(addr string, capacity int) *Server {
 	return &Server{
 		addr:  addr,
-		store: store.New(),
+		store: store.New(capacity),
 	}
 }
 
@@ -51,11 +52,17 @@ func (s *Server) Serve(ln net.Listener) error {
 	defer ln.Close()
 	log.Printf("predikv listening on %s", ln.Addr())
 
-	// MILESTONE 1: single-threaded. We Accept one connection, fully serve it
-	// (handleConn loops until that client disconnects), and only THEN loop back
-	// to Accept the next one. This means a second client must wait for the
-	// first to disconnect. Milestone 2 will replace this with `go
-	// s.handleConn(conn)` so connections are served concurrently.
+	// MILESTONE 2: one goroutine per connection. Accept returns as soon as a
+	// client connects; we hand that connection to its own goroutine and loop
+	// straight back to Accept the next one, so many clients are served
+	// concurrently. Goroutines are extremely cheap (a few KB of stack that
+	// grows on demand), so goroutine-per-connection scales to thousands of
+	// clients — this is the idiomatic Go server model.
+	//
+	// Because those goroutines now share one store.Store, every store operation
+	// is guarded by a mutex inside the store (see store.go). The `go` keyword
+	// below is the single line that turns this from Milestone 1's
+	// serve-one-at-a-time server into a concurrent one.
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -64,7 +71,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			log.Printf("accept error: %v", err)
 			continue
 		}
-		s.handleConn(conn)
+		go s.handleConn(conn)
 	}
 }
 

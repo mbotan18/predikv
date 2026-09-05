@@ -1,52 +1,124 @@
 // Package store holds predikv's in-memory key-value data.
 //
-// MILESTONE 1 SCOPE: this is a plain map with NO locking. The Milestone 1
-// server accepts and fully handles one connection at a time (single-threaded),
-// so no two goroutines ever touch the map concurrently and a mutex would be
-// dead weight. Milestone 2 introduces a goroutine per connection and will add
-// synchronisation here (the spec asks us to choose and justify sync.RWMutex vs
-// a sharded map at that point). Keeping the lock-free version first makes that
-// change, and the reason for it, explicit in the git history.
+// MILESTONE 2 changes vs Milestone 1:
+//   - The server now runs a goroutine per connection, so multiple goroutines
+//     can hit the store at once. That means every access to the shared map
+//     must be synchronised, or the Go race detector (and, eventually, reality)
+//     will find torn reads/writes.
+//   - The store is now optionally size-bounded and evicts the least-recently-
+//     used key when it grows past capacity, using the eviction.LRU tracker.
 package store
 
-// Store is an in-memory string-to-string map. Values are stored as plain Go
-// strings; in Go a string is an immutable byte sequence, so it is binary-safe
-// and can hold whatever bytes a RESP bulk string carried.
+import (
+	"sync"
+
+	"predikv/eviction"
+)
+
+// Store is a concurrency-safe, optionally size-bounded key-value map.
+//
+// LOCKING STRATEGY (a decision the spec asks us to make and justify —
+// "single sync.RWMutex vs sharded map"):
+//
+// We use ONE plain sync.Mutex guarding the whole store. Reasoning:
+//
+//  1. Plain Mutex, not RWMutex. An RWMutex only helps when there are many
+//     read-only operations that can safely run in parallel. But here even a GET
+//     mutates shared state: it moves the key to the front of the LRU list
+//     (recency update). So GET is a writer too, an RLock would be unsafe for
+//     it, and RWMutex's concurrent-reader advantage would never actually apply.
+//     A plain Mutex is simpler and has less overhead for this access pattern.
+//
+//  2. Single lock, not a sharded map. Sharding (N maps each with its own lock,
+//     keyed by hash of the key) reduces contention by letting operations on
+//     different shards proceed in parallel. We reject it here because our
+//     eviction is GLOBAL: LRU order — and, from Milestone 4, the Markov access
+//     sequence — is defined across ALL keys, not per shard. Per-shard LRU would
+//     silently change eviction semantics (you'd evict the LRU *within a shard*,
+//     not globally), and a per-shard Markov model would fragment the very
+//     access sequence we want to learn. Keeping one global lock keeps those
+//     models correct and the code easy to reason about.
+//
+//  3. The cost: all operations serialise on this one lock, so under very high
+//     concurrency it becomes the throughput ceiling. That is an acceptable
+//     trade for a portfolio project that prioritises correctness and
+//     explainability. If profiling later showed this lock as the bottleneck,
+//     the next step would be sharding the VALUE map for parallelism while
+//     keeping a single global structure (behind its own lock) for the access
+//     log the predictor needs — more complex, hence deferred.
 type Store struct {
-	data map[string]string
+	mu       sync.Mutex
+	data     map[string]string
+	lru      *eviction.LRU
+	capacity int // 0 == unbounded (no eviction); >0 == max number of keys
 }
 
-// New returns an empty, ready-to-use Store.
-func New() *Store {
+// New returns an empty store. capacity <= 0 means unbounded (Milestone 1
+// behaviour); a positive capacity enables LRU eviction past that many keys.
+func New(capacity int) *Store {
 	return &Store{
-		// Pre-create the map. A nil map can be read from but panics on write,
-		// so we must make() it before any Set.
-		data: make(map[string]string),
+		data:     make(map[string]string),
+		lru:      eviction.NewLRU(),
+		capacity: capacity,
 	}
 }
 
-// Get returns the value for key and whether it was present. Returning the
-// boolean (the "comma ok" idiom) lets callers distinguish a missing key from a
-// key whose value happens to be the empty string — a distinction the RESP nil
-// reply relies on.
+// Get returns the value for key and whether it was present. On a hit it records
+// the access so the key becomes most-recently-used; a miss touches nothing
+// (there is no key to track).
 func (s *Store) Get(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	v, ok := s.data[key]
+	if ok {
+		s.lru.RecordAccess(key)
+	}
 	return v, ok
 }
 
-// Set stores value under key, overwriting any existing value (Redis SET
-// semantics: it always succeeds and replaces).
+// Set stores value under key (overwriting any existing value) and marks the key
+// most-recently-used. If this INSERT pushes the store past its capacity, the
+// least-recently-used key is evicted.
 func (s *Store) Set(key, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Whether the key already existed decides if the store actually grows.
+	_, existed := s.data[key]
 	s.data[key] = value
+	// RecordAccess before the capacity check so the key we just wrote is at the
+	// FRONT (most-recently-used) and therefore can never be its own eviction
+	// victim.
+	s.lru.RecordAccess(key)
+
+	// Only evict when: the store is bounded, we genuinely ADDED a key (an
+	// overwrite doesn't change the key count), and we are now over capacity.
+	if s.capacity > 0 && !existed && len(s.data) > s.capacity {
+		if victim, ok := s.lru.Evict(); ok {
+			delete(s.data, victim)
+		}
+	}
 }
 
-// Delete removes key and reports whether it existed. The boolean lets the DEL
-// command reply with the correct count (1 if something was removed, 0 if the
-// key was already absent). Deleting a missing key is a no-op, not an error.
+// Delete removes key and reports whether it existed. It also drops the key from
+// the LRU tracker so no dangling recency entry survives the value.
 func (s *Store) Delete(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	_, existed := s.data[key]
 	if existed {
 		delete(s.data, key)
+		s.lru.Remove(key)
 	}
 	return existed
+}
+
+// Len returns the current number of keys. Provided mainly so tests can assert
+// on the store's size without reaching into its internals.
+func (s *Store) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data)
 }

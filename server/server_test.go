@@ -22,7 +22,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	srv := New("") // addr unused; we pass our own listener to Serve.
+	srv := New("", 0) // addr unused; we pass our own listener to Serve. 0 == unbounded.
 	// Run the blocking accept loop in the background for the test's duration.
 	go srv.Serve(ln)
 
@@ -89,7 +89,7 @@ func TestMalformedInputDoesNotCrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := New("")
+	srv := New("", 0)
 	go srv.Serve(ln)
 
 	// Client 1 sends garbage that is not valid RESP.
