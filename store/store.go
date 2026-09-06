@@ -51,6 +51,11 @@ type Store struct {
 	data     map[string]string
 	lru      *eviction.LRU
 	capacity int // 0 == unbounded (no eviction); >0 == max number of keys
+
+	// log records the global sequence of accessed keys (Milestone 3) for the
+	// Markov predictor to learn from (Milestone 4). It is its own thread-safe
+	// type, so it is safe to hand out via AccessLog() to other packages.
+	log *AccessLog
 }
 
 // New returns an empty store. capacity <= 0 means unbounded (Milestone 1
@@ -60,8 +65,14 @@ func New(capacity int) *Store {
 		data:     make(map[string]string),
 		lru:      eviction.NewLRU(),
 		capacity: capacity,
+		log:      NewAccessLog(defaultLogCap),
 	}
 }
+
+// AccessLog exposes the access-sequence log. The returned *AccessLog satisfies
+// eviction.AccessSource, which is how the predictive policy (Milestone 4/5)
+// will read the sequence without the two packages importing each other.
+func (s *Store) AccessLog() *AccessLog { return s.log }
 
 // Get returns the value for key and whether it was present. On a hit it records
 // the access so the key becomes most-recently-used; a miss touches nothing
@@ -73,6 +84,7 @@ func (s *Store) Get(key string) (string, bool) {
 	v, ok := s.data[key]
 	if ok {
 		s.lru.RecordAccess(key)
+		s.log.Append(key) // only a successful (hit) GET counts as an access
 	}
 	return v, ok
 }
@@ -91,6 +103,7 @@ func (s *Store) Set(key, value string) {
 	// FRONT (most-recently-used) and therefore can never be its own eviction
 	// victim.
 	s.lru.RecordAccess(key)
+	s.log.Append(key) // every successful SET is an access, even an overwrite
 
 	// Only evict when: the store is bounded, we genuinely ADDED a key (an
 	// overwrite doesn't change the key count), and we are now over capacity.

@@ -4,7 +4,15 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+
+	"predikv/eviction"
 )
+
+// Compile-time proof that the store's access log satisfies the eviction
+// package's AccessSource interface. This is the decoupling contract from
+// Milestone 3 task 3: if the log ever stopped implementing the interface the
+// Markov predictor reads through, this line would fail to compile.
+var _ eviction.AccessSource = (*AccessLog)(nil)
 
 func TestSetGet(t *testing.T) {
 	s := New(0) // 0 == unbounded
@@ -130,7 +138,7 @@ func TestConcurrentAccessSafety(t *testing.T) {
 	const opsEach = 2000
 
 	var wg sync.WaitGroup
-	wg.Add(goroutines)
+	wg.Add(goroutines + 1)
 	for g := 0; g < goroutines; g++ {
 		go func(id int) {
 			defer wg.Done()
@@ -150,11 +158,41 @@ func TestConcurrentAccessSafety(t *testing.T) {
 			}
 		}(g)
 	}
+	// A separate reader draining the access log while the others mutate it, so
+	// -race exercises concurrent Store writes vs AccessLog reads across the
+	// package boundary (the path the Markov predictor will use).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < opsEach; i++ {
+			_ = s.AccessLog().Recent(50)
+		}
+	}()
 	wg.Wait()
 
 	// The store must never exceed its capacity, no matter the interleaving.
 	if s.Len() > 64 {
 		t.Fatalf("size = %d exceeds capacity 64 after concurrent load", s.Len())
+	}
+}
+
+// TestStoreLogsAccessesInOrder is Milestone 3's criterion 1: after a run of
+// GET/SET calls, we can retrieve the last N accessed keys in order. It also
+// pins the "what counts as an access" rules: GET hits and SETs are logged; GET
+// misses and DELetes are not.
+func TestStoreLogsAccessesInOrder(t *testing.T) {
+	s := New(0)
+
+	s.Set("a", "1")      // logged: a
+	s.Set("b", "2")      // logged: a, b
+	s.Get("a")           // hit  -> logged: a, b, a
+	s.Get("missing")     // miss -> NOT logged
+	s.Delete("b")        // del  -> NOT logged
+	s.Set("a", "1-again") // overwrite still counts -> logged: a, b, a, a
+
+	got := s.AccessLog().Recent(10)
+	want := []string{"a", "b", "a", "a"}
+	if !eq(got, want) {
+		t.Fatalf("access sequence = %v; want %v", got, want)
 	}
 }
 
