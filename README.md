@@ -16,6 +16,9 @@ Markov-chain-based predictive eviction policy instead of standard LRU/LFU.
   concurrency-safe store, and size-bounded LRU eviction (`-maxsize`).
 - **Milestone 3 (done):** a global, fixed-size access-sequence log recording
   every successful GET/SET, exposed to the eviction package via an interface.
+- **Milestone 4 (done):** a second-order Markov chain over the access sequence,
+  updated online, with a `Predict` function using Laplace smoothing and
+  first-order/uniform backoff. Not yet wired into eviction (that is M5).
 
 ### Run it
 
@@ -62,3 +65,12 @@ docs/spec.md       the full build specification
   `store`; the `eviction` package declares the small `AccessSource` interface it
   needs and the log satisfies it structurally, so neither package imports the
   other for this and Milestone 5 can swap eviction policies cleanly.
+- **Second-order Markov chain, add-one smoothing, with backoff.** The predictor
+  learns `P(next | last-two-keys)`. Second order (two keys of context) is the
+  bias/variance sweet spot: more sequential structure than first-order, without
+  the data-sparsity blow-up of higher orders. Predictions use Laplace (add-one)
+  smoothing — `(count+1)/(total+V)` — so no plausible transition is ever
+  assigned probability zero; unseen 2-key contexts back off to the first-order
+  model, then to a uniform floor. Directly reuses the n-gram transition-matrix
+  method from the author's text-generation dissertation, applied to cache
+  access prediction. (See `eviction/markov.go`.)
