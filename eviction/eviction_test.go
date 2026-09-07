@@ -2,16 +2,19 @@ package eviction
 
 import "testing"
 
-// drainOrder repeatedly evicts until empty and returns the keys in the order
-// they were evicted, i.e. least-recently-used first. Handy for asserting the
-// full recency ordering in one shot.
+// drainOrder repeatedly selects-and-removes the victim until empty and returns
+// the keys in the order they left, i.e. least-recently-used first. Handy for
+// asserting the full recency ordering in one shot. (SelectVictim is a pure
+// query now, so we call Remove to actually advance — mirroring what the store
+// does on a real eviction.)
 func drainOrder(l *LRU) []string {
 	var out []string
 	for {
-		k, ok := l.Evict()
+		k, ok := l.SelectVictim()
 		if !ok {
 			return out
 		}
+		l.Remove(k)
 		out = append(out, k)
 	}
 }
@@ -32,12 +35,12 @@ func equal(a, b []string) bool {
 // and re-accessing a key makes it youngest.
 func TestEvictionOrder(t *testing.T) {
 	l := NewLRU()
-	l.RecordAccess("A") // oldest
-	l.RecordAccess("B")
-	l.RecordAccess("C") // youngest -> order oldest..youngest: A, B, C
+	l.OnAccess("A") // oldest
+	l.OnAccess("B")
+	l.OnAccess("C") // youngest -> order oldest..youngest: A, B, C
 
 	// Re-access A: it should jump to youngest, giving B, C, A.
-	l.RecordAccess("A")
+	l.OnAccess("A")
 
 	got := drainOrder(l)
 	want := []string{"B", "C", "A"} // evicted least-recently-used first
@@ -46,19 +49,24 @@ func TestEvictionOrder(t *testing.T) {
 	}
 }
 
-// TestEvictReturnsLRU checks a single Evict pops exactly the least-recently-used
-// key and no other.
-func TestEvictReturnsLRU(t *testing.T) {
+// TestSelectVictimReturnsLRU checks SelectVictim names the least-recently-used
+// key, and that it is a pure query until Remove is called.
+func TestSelectVictimReturnsLRU(t *testing.T) {
 	l := NewLRU()
 	for _, k := range []string{"x", "y", "z"} { // z youngest, x oldest
-		l.RecordAccess(k)
+		l.OnAccess(k)
 	}
-	got, ok := l.Evict()
+	got, ok := l.SelectVictim()
 	if !ok || got != "x" {
-		t.Fatalf("Evict = %q,%v; want \"x\",true (the oldest)", got, ok)
+		t.Fatalf("SelectVictim = %q,%v; want \"x\",true (the oldest)", got, ok)
 	}
+	// Pure query: nothing removed yet.
+	if l.Len() != 3 {
+		t.Fatalf("Len after SelectVictim (no Remove) = %d; want 3", l.Len())
+	}
+	l.Remove(got)
 	if l.Len() != 2 {
-		t.Fatalf("Len after one Evict = %d; want 2", l.Len())
+		t.Fatalf("Len after Remove = %d; want 2", l.Len())
 	}
 }
 
@@ -66,9 +74,9 @@ func TestEvictReturnsLRU(t *testing.T) {
 // the eviction order entirely (it must not resurface as a victim).
 func TestRemoveThenEvict(t *testing.T) {
 	l := NewLRU()
-	l.RecordAccess("A")
-	l.RecordAccess("B")
-	l.RecordAccess("C")
+	l.OnAccess("A")
+	l.OnAccess("B")
+	l.OnAccess("C")
 
 	l.Remove("B") // B is gone; order is now A (oldest), C (youngest)
 
@@ -83,11 +91,11 @@ func TestRemoveThenEvict(t *testing.T) {
 func TestReaccessUpdatesRecency(t *testing.T) {
 	l := NewLRU()
 	for _, k := range []string{"a", "b", "c", "d"} {
-		l.RecordAccess(k)
+		l.OnAccess(k)
 	}
 	// order: a,b,c,d. Touch b and then a.
-	l.RecordAccess("b") // -> a,c,d,b
-	l.RecordAccess("a") // -> c,d,b,a
+	l.OnAccess("b") // -> a,c,d,b
+	l.OnAccess("a") // -> c,d,b,a
 
 	got := drainOrder(l)
 	want := []string{"c", "d", "b", "a"}
@@ -96,12 +104,12 @@ func TestReaccessUpdatesRecency(t *testing.T) {
 	}
 }
 
-// TestEvictEmpty confirms evicting an empty tracker is safe and reports ok=false
-// rather than panicking on the sentinels.
+// TestEvictEmpty confirms selecting a victim on an empty tracker is safe and
+// reports ok=false rather than panicking on the sentinels.
 func TestEvictEmpty(t *testing.T) {
 	l := NewLRU()
-	if _, ok := l.Evict(); ok {
-		t.Fatalf("Evict on empty LRU should return ok=false")
+	if _, ok := l.SelectVictim(); ok {
+		t.Fatalf("SelectVictim on empty LRU should return ok=false")
 	}
 	// And Remove of an unknown key must be a harmless no-op.
 	l.Remove("ghost")

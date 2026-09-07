@@ -88,15 +88,16 @@ func (l *LRU) pushFront(n *node) {
 	l.head.next = n
 }
 
-// RecordAccess marks key as most-recently-used. Brand-new keys are inserted at
-// the front; already-known keys are moved to the front. Both GET and SET call
-// this, because in LRU terms a read "uses" a key just as much as a write does —
-// that is the whole point of *recency*-based eviction.
+// OnAccess marks key as most-recently-used. Brand-new keys are inserted at the
+// front; already-known keys are moved to the front. Both GET and SET call this,
+// because in LRU terms a read "uses" a key just as much as a write does — that
+// is the whole point of *recency*-based eviction. This is the LRU's
+// implementation of the EvictionPolicy interface's OnAccess.
 //
 // (Note this is also why a plain sync.Mutex, not sync.RWMutex, guards the store:
 // since even a GET mutates this list, a read-lock could not be used for GET, so
 // RWMutex's concurrent-reader benefit would never apply. See store.go.)
-func (l *LRU) RecordAccess(key string) {
+func (l *LRU) OnAccess(key string) {
 	if n, ok := l.index[key]; ok {
 		// Known key: detach from its current spot and re-insert at the front.
 		l.unlink(n)
@@ -119,15 +120,15 @@ func (l *LRU) Remove(key string) {
 	}
 }
 
-// Evict removes and returns the least-recently-used key: the real node just
-// before the tail sentinel. ok is false only when the tracker is empty (i.e.
-// tail.prev has looped all the way back to the head sentinel).
-func (l *LRU) Evict() (key string, ok bool) {
+// SelectVictim returns the least-recently-used key — the real node just before
+// the tail sentinel — WITHOUT removing it. It is a pure query: the store, after
+// deleting the returned key from its map, calls Remove to unlink it here. ok is
+// false only when the tracker is empty (tail.prev has looped back to the head
+// sentinel). This is the LRU's implementation of EvictionPolicy.SelectVictim.
+func (l *LRU) SelectVictim() (key string, ok bool) {
 	victim := l.tail.prev
 	if victim == l.head {
 		return "", false // empty list: head and tail sentinels are adjacent
 	}
-	l.unlink(victim)
-	delete(l.index, victim.key)
 	return victim.key, true
 }

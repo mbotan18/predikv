@@ -145,6 +145,17 @@ func (m *Markov) LearnFrom(src AccessSource, n int) {
 	m.Train(src.Recent(n))
 }
 
+// Context returns the current sliding window — the last two keys observed —
+// which is the context the NEXT access will be predicted from. Before two keys
+// have been seen the missing slots are empty strings (an unseen context, which
+// Predict handles by backing off). The Markov eviction policy uses this so it
+// doesn't have to track the window a second time.
+func (m *Markov) Context() (prev2, prev1 string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.prev2, m.prev1
+}
+
 // Predict returns candidate next-keys for the context (prev2, prev1), ranked by
 // smoothed probability, most likely first (ties broken by key name so results
 // are deterministic and testable).

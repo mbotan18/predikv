@@ -15,7 +15,7 @@ import (
 var _ eviction.AccessSource = (*AccessLog)(nil)
 
 func TestSetGet(t *testing.T) {
-	s := New(0) // 0 == unbounded
+	s := New(0, eviction.NewLRU()) // 0 == unbounded
 
 	// Missing key: value zero, ok=false.
 	if _, ok := s.Get("nope"); ok {
@@ -39,7 +39,7 @@ func TestSetGet(t *testing.T) {
 // on: an empty-string value is PRESENT (ok=true), which is different from a
 // missing key (ok=false).
 func TestEmptyValueVsMissing(t *testing.T) {
-	s := New(0)
+	s := New(0, eviction.NewLRU())
 	s.Set("empty", "")
 	if got, ok := s.Get("empty"); !ok || got != "" {
 		t.Fatalf("Get(empty) = %q,%v; want \"\",true", got, ok)
@@ -50,7 +50,7 @@ func TestEmptyValueVsMissing(t *testing.T) {
 }
 
 func TestDelete(t *testing.T) {
-	s := New(0)
+	s := New(0, eviction.NewLRU())
 	s.Set("k", "v")
 
 	if !s.Delete("k") {
@@ -73,7 +73,7 @@ func TestDelete(t *testing.T) {
 // This is the "fair baseline" check: if the store were faking LRU or ignoring
 // the GET-as-touch, A would be wrongly evicted.
 func TestLRUEvictionAcceptanceScenario(t *testing.T) {
-	s := New(3)
+	s := New(3, eviction.NewLRU())
 
 	s.Set("A", "1")
 	s.Set("B", "2")
@@ -100,7 +100,7 @@ func TestLRUEvictionAcceptanceScenario(t *testing.T) {
 // TestOverwriteDoesNotEvict checks that re-SETting an existing key does not
 // count as growth and therefore never triggers an eviction.
 func TestOverwriteDoesNotEvict(t *testing.T) {
-	s := New(2)
+	s := New(2, eviction.NewLRU())
 	s.Set("A", "1")
 	s.Set("B", "2") // full at 2
 	s.Set("A", "1-updated")
@@ -117,7 +117,7 @@ func TestOverwriteDoesNotEvict(t *testing.T) {
 
 // TestUnboundedNeverEvicts confirms capacity 0 keeps everything.
 func TestUnboundedNeverEvicts(t *testing.T) {
-	s := New(0)
+	s := New(0, eviction.NewLRU())
 	for i := 0; i < 1000; i++ {
 		s.Set(strconv.Itoa(i), "v")
 	}
@@ -132,7 +132,7 @@ func TestUnboundedNeverEvicts(t *testing.T) {
 // ever mutated without the lock. Capacity is bounded so eviction runs
 // concurrently with reads and writes — the most contended path.
 func TestConcurrentAccessSafety(t *testing.T) {
-	s := New(64) // small capacity so eviction fires constantly under load
+	s := New(64, eviction.NewLRU()) // small capacity so eviction fires constantly under load
 
 	const goroutines = 50
 	const opsEach = 2000
@@ -180,7 +180,7 @@ func TestConcurrentAccessSafety(t *testing.T) {
 // pins the "what counts as an access" rules: GET hits and SETs are logged; GET
 // misses and DELetes are not.
 func TestStoreLogsAccessesInOrder(t *testing.T) {
-	s := New(0)
+	s := New(0, eviction.NewLRU())
 
 	s.Set("a", "1")      // logged: a
 	s.Set("b", "2")      // logged: a, b

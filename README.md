@@ -18,13 +18,19 @@ Markov-chain-based predictive eviction policy instead of standard LRU/LFU.
   every successful GET/SET, exposed to the eviction package via an interface.
 - **Milestone 4 (done):** a second-order Markov chain over the access sequence,
   updated online, with a `Predict` function using Laplace smoothing and
-  first-order/uniform backoff. Not yet wired into eviction (that is M5).
+  first-order/uniform backoff.
+- **Milestone 5 (done):** an `EvictionPolicy` interface implemented by both LRU
+  and a new predictive Markov policy, selectable with `-policy lru|markov`. The
+  Markov policy combines recency and prediction into a per-key score (below).
 
 ### Run it
 
 ```
-go run . -port 6380 -maxsize 1000
+go run . -port 6380 -maxsize 1000 -policy markov
 ```
+
+`-policy` is `lru` (recency baseline) or `markov` (predictive); `-maxsize 0`
+means unbounded (no eviction).
 
 Then connect with `redis-cli -p 6380`, or (if you don't have redis-cli) use the
 raw-TCP / test methods described when this milestone was delivered.
@@ -74,3 +80,37 @@ docs/spec.md       the full build specification
   model, then to a uniform floor. Directly reuses the n-gram transition-matrix
   method from the author's text-generation dissertation, applied to cache
   access prediction. (See `eviction/markov.go`.)
+
+### Predictive eviction scoring formula
+
+When the store is full, the Markov policy scores every cached key and evicts the
+lowest. For a key *k*, given the last two accessed keys as context:
+
+```
+score(k) = recency(k) + α · P(k | last-two-keys)
+```
+
+- **recency(k) ∈ [0, 1]** — the key's last-access time, normalized across the
+  currently cached keys (0 = oldest, 1 = newest). This is the LRU signal,
+  deliberately retained.
+- **P(k | context) ∈ [0, 1)** — the second-order Markov model's smoothed
+  probability that *k* is the *next* key accessed (0 if the model doesn't list
+  it). This is the predictive boost.
+- **α ≥ 0** — prediction weight, default **2.0**. Larger α lets prediction
+  override recency more aggressively.
+
+Two rules keep it robust:
+
+1. **The most-recently-used key is never a candidate** — evicting the key you
+   just touched would break the basic LRU guarantee, so it is excluded.
+2. **Recency is always kept** (never prediction-only). On cold start / novel
+   keys the model returns a near-uniform distribution, which adds the same
+   constant to every key and cannot re-rank them — so the policy gracefully
+   degrades to plain LRU exactly when prediction has nothing to say.
+
+Worked example (why it beats LRU on structured traffic): after the access
+stream `A B C A B C D A B`, the context is `(A,B)`, which the model has learned
+is followed by `C`. But `C` is also the least-recently-used cached key, so plain
+LRU would evict `C` — right before it is about to be requested again. The Markov
+score rescues it: `score(C) = 0 + 2·0.5 = 1.0`, while the unpredicted `D` scores
+`0.33` and is evicted instead.

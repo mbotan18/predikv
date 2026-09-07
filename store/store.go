@@ -49,8 +49,8 @@ import (
 type Store struct {
 	mu       sync.Mutex
 	data     map[string]string
-	lru      *eviction.LRU
-	capacity int // 0 == unbounded (no eviction); >0 == max number of keys
+	policy   eviction.EvictionPolicy // pluggable: LRU or Markov (Milestone 5)
+	capacity int                     // 0 == unbounded (no eviction); >0 == max keys
 
 	// log records the global sequence of accessed keys (Milestone 3) for the
 	// Markov predictor to learn from (Milestone 4). It is its own thread-safe
@@ -58,12 +58,14 @@ type Store struct {
 	log *AccessLog
 }
 
-// New returns an empty store. capacity <= 0 means unbounded (Milestone 1
-// behaviour); a positive capacity enables LRU eviction past that many keys.
-func New(capacity int) *Store {
+// New returns an empty store using the given eviction policy. capacity <= 0
+// means unbounded (no eviction); a positive capacity evicts via the policy once
+// there are more than capacity keys. The policy is injected (Milestone 5) so
+// the same store works with either LRU or the Markov policy, chosen at startup.
+func New(capacity int, policy eviction.EvictionPolicy) *Store {
 	return &Store{
 		data:     make(map[string]string),
-		lru:      eviction.NewLRU(),
+		policy:   policy,
 		capacity: capacity,
 		log:      NewAccessLog(defaultLogCap),
 	}
@@ -83,7 +85,7 @@ func (s *Store) Get(key string) (string, bool) {
 
 	v, ok := s.data[key]
 	if ok {
-		s.lru.RecordAccess(key)
+		s.policy.OnAccess(key)
 		s.log.Append(key) // only a successful (hit) GET counts as an access
 	}
 	return v, ok
@@ -99,17 +101,19 @@ func (s *Store) Set(key, value string) {
 	// Whether the key already existed decides if the store actually grows.
 	_, existed := s.data[key]
 	s.data[key] = value
-	// RecordAccess before the capacity check so the key we just wrote is at the
-	// FRONT (most-recently-used) and therefore can never be its own eviction
-	// victim.
-	s.lru.RecordAccess(key)
+	// OnAccess before the capacity check so the key we just wrote is the
+	// most-recently-used and therefore can never be its own eviction victim.
+	s.policy.OnAccess(key)
 	s.log.Append(key) // every successful SET is an access, even an overwrite
 
 	// Only evict when: the store is bounded, we genuinely ADDED a key (an
 	// overwrite doesn't change the key count), and we are now over capacity.
 	if s.capacity > 0 && !existed && len(s.data) > s.capacity {
-		if victim, ok := s.lru.Evict(); ok {
+		// The policy PICKS the victim; the store deletes it and then tells the
+		// policy to forget it, keeping the two exactly in sync.
+		if victim, ok := s.policy.SelectVictim(); ok {
 			delete(s.data, victim)
+			s.policy.Remove(victim)
 		}
 	}
 }
@@ -123,7 +127,7 @@ func (s *Store) Delete(key string) bool {
 	_, existed := s.data[key]
 	if existed {
 		delete(s.data, key)
-		s.lru.Remove(key)
+		s.policy.Remove(key)
 	}
 	return existed
 }

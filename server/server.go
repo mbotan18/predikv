@@ -12,6 +12,7 @@ import (
 	"net"
 	"strings"
 
+	"predikv/eviction"
 	"predikv/protocol"
 	"predikv/store"
 )
@@ -23,12 +24,12 @@ type Server struct {
 }
 
 // New builds a Server that will listen on addr (e.g. ":6380") with a store of
-// the given capacity (0 == unbounded). The store is created here so its
-// lifetime matches the server's.
-func New(addr string, capacity int) *Server {
+// the given capacity (0 == unbounded) using the given eviction policy. The
+// store is created here so its lifetime matches the server's.
+func New(addr string, capacity int, policy eviction.EvictionPolicy) *Server {
 	return &Server{
 		addr:  addr,
-		store: store.New(capacity),
+		store: store.New(capacity, policy),
 	}
 }
 

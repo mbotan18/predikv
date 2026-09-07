@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"predikv/eviction"
 )
 
 // TestEndToEnd exercises the full stack — TCP + RESP parsing + store +
@@ -22,7 +24,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	srv := New("", 0) // addr unused; we pass our own listener to Serve. 0 == unbounded.
+	srv := New("", 0, eviction.NewLRU()) // addr unused; we pass our own listener to Serve. 0 == unbounded.
 	// Run the blocking accept loop in the background for the test's duration.
 	go srv.Serve(ln)
 
@@ -89,7 +91,7 @@ func TestMalformedInputDoesNotCrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := New("", 0)
+	srv := New("", 0, eviction.NewLRU())
 	go srv.Serve(ln)
 
 	// Client 1 sends garbage that is not valid RESP.
@@ -120,6 +122,86 @@ func TestMalformedInputDoesNotCrash(t *testing.T) {
 	}
 	if got := readReply(t, bufio.NewReader(c2)); got != "+PONG\r\n" {
 		t.Fatalf("PING after malformed input = %q; want +PONG (server should still be alive)", got)
+	}
+}
+
+// TestEndToEndBothPolicies is Milestone 5's criterion 2: the server behaves
+// correctly end-to-end under BOTH eviction policies. We run the same command
+// battery — including a bounded-capacity eviction — against an lru-backed and a
+// markov-backed server and require identical, correct RESP behaviour. (Which
+// KEY gets evicted can differ between policies; that SET/GET/DEL all work and
+// capacity is respected must not.)
+func TestEndToEndBothPolicies(t *testing.T) {
+	policies := map[string]func() eviction.EvictionPolicy{
+		"lru":    func() eviction.EvictionPolicy { return eviction.NewLRU() },
+		"markov": func() eviction.EvictionPolicy { return eviction.NewMarkovPolicy() },
+	}
+
+	for name, mk := range policies {
+		t.Run(name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			srv := New("", 2, mk()) // capacity 2 so eviction actually fires
+			go srv.Serve(ln)
+
+			conn, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			r := bufio.NewReader(conn)
+
+			send := func(parts ...string) string {
+				var b strings.Builder
+				b.WriteString("*" + itoa(len(parts)) + "\r\n")
+				for _, p := range parts {
+					b.WriteString("$" + itoa(len(p)) + "\r\n" + p + "\r\n")
+				}
+				if _, err := conn.Write([]byte(b.String())); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+				return readReply(t, r)
+			}
+
+			// Core commands work regardless of policy.
+			if got := send("SET", "k1", "v1"); got != "+OK\r\n" {
+				t.Fatalf("[%s] SET reply = %q; want +OK", name, got)
+			}
+			if got := send("GET", "k1"); got != "$2\r\nv1\r\n" {
+				t.Fatalf("[%s] GET k1 = %q; want bulk v1", name, got)
+			}
+			if got := send("PING"); got != "+PONG\r\n" {
+				t.Fatalf("[%s] PING = %q; want +PONG", name, got)
+			}
+
+			// Insert enough distinct keys to force eviction (capacity 2).
+			send("SET", "k2", "v2")
+			send("SET", "k3", "v3") // now over capacity -> one key evicted
+
+			// Exactly one of the three original keys should be gone; the store
+			// must not exceed capacity. Count how many survive.
+			survivors := 0
+			for _, k := range []string{"k1", "k2", "k3"} {
+				if send("GET", k) != "$-1\r\n" {
+					survivors++
+				}
+			}
+			if survivors != 2 {
+				t.Fatalf("[%s] survivors = %d; want 2 (capacity respected)", name, survivors)
+			}
+
+			// DEL still works and reports the right count.
+			// (k3 was the last inserted, so it is present under both policies.)
+			if got := send("DEL", "k3"); got != ":1\r\n" {
+				t.Fatalf("[%s] DEL k3 = %q; want :1", name, got)
+			}
+			if got := send("GET", "k3"); got != "$-1\r\n" {
+				t.Fatalf("[%s] GET k3 after DEL = %q; want nil", name, got)
+			}
+		})
 	}
 }
 
