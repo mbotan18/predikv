@@ -25,19 +25,21 @@ func main() {
 	// policy selects the eviction strategy. "lru" is the recency baseline;
 	// "markov" is the predictive policy. Same flag drives the A/B benchmark in
 	// Milestone 6.
-	policyName := flag.String("policy", "lru", "eviction policy: lru | markov")
+	policyName := flag.String("policy", "lru", "eviction policy: lru | lfu | markov")
 	flag.Parse()
 
-	// Build the chosen eviction policy. Both satisfy eviction.EvictionPolicy, so
+	// Build the chosen eviction policy. All satisfy eviction.EvictionPolicy, so
 	// the rest of the program is identical regardless of which one is picked.
 	var policy eviction.EvictionPolicy
 	switch strings.ToLower(*policyName) {
 	case "lru":
 		policy = eviction.NewLRU()
+	case "lfu":
+		policy = eviction.NewLFU()
 	case "markov":
 		policy = eviction.NewMarkovPolicy()
 	default:
-		log.Fatalf("predikv: unknown -policy %q (want \"lru\" or \"markov\")", *policyName)
+		log.Fatalf("predikv: unknown -policy %q (want \"lru\", \"lfu\" or \"markov\")", *policyName)
 	}
 
 	// Bind on all interfaces at the chosen port. fmt.Sprintf(":%d", port)

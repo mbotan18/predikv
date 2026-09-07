@@ -39,5 +39,6 @@ type EvictionPolicy interface {
 // failing mysteriously at the call site.
 var (
 	_ EvictionPolicy = (*LRU)(nil)
+	_ EvictionPolicy = (*LFU)(nil)
 	_ EvictionPolicy = (*MarkovPolicy)(nil)
 )

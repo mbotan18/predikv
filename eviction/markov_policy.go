@@ -2,13 +2,35 @@ package eviction
 
 import "math"
 
-// defaultAlpha is how strongly a Markov prediction can override recency in the
-// eviction score. With alpha = 2, a predicted-next key with probability 0.5
-// gets a +1.0 boost — enough to lift even the oldest key (recency 0) above a
-// mid-recency, unpredicted one, which is exactly the "rescue the key we're
-// about to need" behaviour we want. It is a tunable knob; the value is
-// documented in the README so the policy stays explainable, not a black box.
-const defaultAlpha = 2.0
+// recencyWeight (beta) is how much the recency signal counts RELATIVE to the
+// prediction signal in the eviction score. Prediction is the primary driver
+// (that is the whole point of the policy), so recency gets a small weight: it
+// only decides between keys the model is equally (un)sure about. beta = 0.25
+// lets a confidently predicted key clearly outrank an unpredicted one, while
+// still ordering unpredicted keys by recency. It is a tunable knob, documented
+// in the README so the policy stays explainable rather than a black box.
+const recencyWeight = 0.25
+
+// horizon and pathDecay control the forward LOOKAHEAD (see futureScores). A
+// single-step predictor can only ever protect the one immediately-next key, so
+// as soon as more than one upcoming key is missing it collapses to LRU. Walking
+// the most-likely predicted path `horizon` steps ahead lets the policy protect
+// the whole RUN of keys about to be needed, which is what actually beats LRU on
+// looping/sequential access. pathDecay (<1) weights nearer keys more, so under
+// pressure the SOONEST-needed keys are the ones retained.
+const (
+	horizon   = 96
+	pathDecay = 0.9
+	// minConfidence gates the lookahead: we only follow a predicted step when
+	// the model puts at least this probability on it. A genuine sequential
+	// successor scores high (a well-trained chain approaches ~0.9), whereas mere
+	// frequency skew (a "hot" key under a Zipfian workload sits around ~0.3) or
+	// uniform noise (~1/V) fall below the bar. So this both (a) keeps the walk
+	// honest — it only chases continuations the model is actually confident about
+	// — and (b) stops it running the full horizon on every eviction for
+	// unstructured workloads, which would be far too slow.
+	minConfidence = 0.4
+)
 
 // MarkovPolicy is the predictive eviction policy. It keeps the LRU recency
 // signal AND a second-order Markov model of the access sequence, and evicts the
@@ -16,22 +38,31 @@ const defaultAlpha = 2.0
 //
 // SCORING FORMULA (documented precisely in the README too):
 //
-//	score(key) = recency(key) + alpha * P(key | last-two-keys)
+//	score(key) = future(key) + beta * recency(key)
 //
-//	recency(key) in [0,1]  -- normalized recency of the key's last access among
-//	                          currently cached keys (0 = oldest, 1 = newest).
-//	                          This is the preserved LRU signal.
-//	P(key | ctx)  in [0,1) -- the Markov model's smoothed probability that this
-//	                          key is the NEXT access, given the last two keys
-//	                          (0 if the model doesn't list it). The predictive
-//	                          boost.
-//	alpha          >= 0     -- weight of prediction vs recency (default 2.0).
+//	future(key)  >= 0 -- the PRIMARY signal: how soon the model expects this key
+//	                     to be accessed. Computed by walking the most-likely
+//	                     predicted path `horizon` steps forward from the current
+//	                     context; a key first predicted at step s scores
+//	                     pathDecay^s (nearer = higher), or 0 if it is not on the
+//	                     predicted path at all. See futureScores.
+//	recency(key) in [0,1] -- normalized recency of the key's last access among
+//	                     currently cached keys (0 = oldest, 1 = newest). The
+//	                     retained LRU signal, used as a secondary term.
+//	beta          >= 0 -- weight of recency vs prediction (default 0.25).
 //
-// The victim is the lowest-scoring key. We KEEP the recency term (rather than
-// scoring on prediction alone) because a pure predictor is blind on cold start
-// and to novel keys the model has never seen — it would assign them all the
-// same tiny probability and evict essentially at random. Recency is the safety
-// net; prediction only re-ranks on top of it.
+// The victim is the lowest-scoring key, so we "prefer evicting keys with low
+// predicted-future-access probability" (the spec's wording): keys NOT on the
+// predicted path score only beta*recency and are evicted first, keeping the run
+// of keys the model expects to need next — even when they are the ones plain
+// LRU would have thrown away. That is precisely how the policy beats LRU on
+// sequential patterns.
+//
+// WHY KEEP RECENCY AT ALL (rather than predict-only): on cold start, and for
+// any context the model has never seen, the lookahead stops immediately and
+// future(key) is 0 for everyone. The recency term then decides — so the policy
+// degrades gracefully to plain LRU exactly when prediction has nothing useful
+// to say. A pure predictor would instead evict essentially at random there.
 type MarkovPolicy struct {
 	// No mutex: like the LRU tracker, this policy is only ever called while the
 	// store holds its lock.
@@ -45,15 +76,15 @@ type MarkovPolicy struct {
 	lastAccess map[string]int64
 	clock      int64
 
-	alpha float64
+	beta float64 // recency weight
 }
 
-// NewMarkovPolicy returns a ready policy with a fresh model and default alpha.
+// NewMarkovPolicy returns a ready policy with a fresh model and default weight.
 func NewMarkovPolicy() *MarkovPolicy {
 	return &MarkovPolicy{
 		model:      NewMarkov(),
 		lastAccess: make(map[string]int64),
-		alpha:      defaultAlpha,
+		beta:       recencyWeight,
 	}
 }
 
@@ -77,6 +108,37 @@ func (p *MarkovPolicy) OnAccess(key string) {
 // predicting the keys that remain.
 func (p *MarkovPolicy) Remove(key string) {
 	delete(p.lastAccess, key)
+}
+
+// futureScores walks the most-likely predicted path forward from the current
+// context, up to `horizon` steps, and returns a "how soon will this be needed"
+// weight per key on that path: a key first reached at step s scores
+// pathDecay^s (so the very next key scores ~1 and further-off keys taper).
+//
+// At each step we take the single top-ranked prediction as the assumed next
+// access and advance the context — a greedy walk down the chain the model has
+// learned. We STOP as soon as we hit a context the model has not seen (Known ==
+// false), because from there the prediction would be a meaningless uniform
+// guess; that is also what makes the whole thing collapse cleanly to LRU on
+// cold start (the very first context is unknown, so the map comes back empty).
+// Recording only the FIRST time a key appears keeps the nearest (largest)
+// weight for keys that recur within the horizon.
+func (p *MarkovPolicy) futureScores() map[string]float64 {
+	scores := make(map[string]float64)
+	prev2, prev1 := p.model.Context()
+	weight := 1.0
+	for step := 0; step < horizon; step++ {
+		next, prob, ok := p.model.PredictTop(prev2, prev1)
+		if !ok || prob < minConfidence {
+			break // unseen or not-confident-enough context: stop the walk
+		}
+		if _, seen := scores[next]; !seen {
+			scores[next] = weight
+		}
+		weight *= pathDecay
+		prev2, prev1 = prev1, next
+	}
+	return scores
 }
 
 // SelectVictim scores every currently tracked key and returns the lowest — the
@@ -116,13 +178,9 @@ func (p *MarkovPolicy) SelectVictim() (string, bool) {
 		}
 	}
 
-	// Look up the model's prediction for the current context once, into a map
-	// for O(1) per-key lookup.
-	prev2, prev1 := p.model.Context()
-	predOf := make(map[string]float64)
-	for _, sk := range p.model.Predict(prev2, prev1) {
-		predOf[sk.Key] = sk.Score
-	}
+	// Compute the forward-looking "future access" score for the run of keys the
+	// model expects to be needed next (see futureScores). O(1) lookup per key.
+	future := p.futureScores()
 
 	// span > 0 because n >= 2 and clock ticks are unique, so no divide-by-zero.
 	span := float64(maxT - minT)
@@ -135,7 +193,8 @@ func (p *MarkovPolicy) SelectVictim() (string, bool) {
 			continue // most-recently-used key is never evicted
 		}
 		recency := float64(t-minT) / span
-		score := recency + p.alpha*predOf[k] // predOf[k] is 0 if not predicted
+		// Prediction is primary; recency is the weighted secondary term.
+		score := future[k] + p.beta*recency // future[k] is 0 if not on the path
 		// Lowest score wins; ties broken by smaller key name for determinism.
 		if score < best || (score == best && k < victim) {
 			best = score

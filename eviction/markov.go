@@ -145,6 +145,42 @@ func (m *Markov) LearnFrom(src AccessSource, n int) {
 	m.Train(src.Recent(n))
 }
 
+// PredictTop returns just the single most-likely next key for the context and
+// its smoothed probability. It is a cheaper cousin of Predict used by the
+// eviction policy's forward lookahead: it allocates nothing and does no sort,
+// just an argmax over the context's counts. ok is false when the context is
+// unseen (so there is no confident prediction, only the uniform floor) — the
+// lookahead treats that as a signal to stop.
+func (m *Markov) PredictTop(prev2, prev1 string) (key string, prob float64, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	V := len(m.vocab)
+	if V == 0 {
+		return "", 0, false
+	}
+	counts, seen := m.second[context{prev2: prev2, prev1: prev1}]
+	if !seen {
+		counts, seen = m.first[prev1]
+	}
+	if !seen {
+		return "", 0, false // unseen context -> uniform, i.e. no confident top
+	}
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	denom := float64(total + V)
+	best, bestProb := "", -1.0
+	for k, c := range counts {
+		p := float64(c+1) / denom
+		if p > bestProb || (p == bestProb && k < best) {
+			best, bestProb = k, p
+		}
+	}
+	return best, bestProb, true
+}
+
 // Context returns the current sliding window — the last two keys observed —
 // which is the context the NEXT access will be predicted from. Before two keys
 // have been seen the missing slots are empty strings (an unseen context, which

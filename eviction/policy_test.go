@@ -31,14 +31,18 @@ func feed(p EvictionPolicy, seq []string) {
 // requested again — the worst possible choice. The Markov policy should instead
 // keep C and evict something with no predictive value.
 //
-// Hand-computed Markov scores (alpha = 2, recency normalized over the four
-// cached keys; the most-recently-used key B is never a candidate):
+// Hand-computed Markov scores. The forward lookahead from context (A,B) walks
+// the learned cycle A->B->C->A->B->C..., giving future weights C=1.0, A=0.9,
+// B=0.81 (B is the MRU key, so it is excluded from eviction anyway). Recency is
+// normalized over the cached keys (0=oldest,1=newest) and weighted by beta=0.25:
 //
-//	recency: C=0/3=0.000, D=1/3=0.333, A=2/3=0.667   (B is MRU, excluded)
-//	P(C|A,B) = (2+1)/(2+4) = 0.5 ; all others 0 for this context
-//	score(C) = 0.000 + 2*0.5 = 1.000
-//	score(D) = 0.333 + 2*0   = 0.333   <-- lowest  => Markov victim
-//	score(A) = 0.667 + 2*0   = 0.667
+//	future:  C=1.00, A=0.90, D=0.00           recency: C=0.000, D=0.333, A=0.667
+//	score(C) = 1.00 + 0.25*0.000 = 1.000
+//	score(A) = 0.90 + 0.25*0.667 = 1.067
+//	score(D) = 0.00 + 0.25*0.333 = 0.083   <-- lowest  => Markov victim
+//
+// So D (not on the predicted path) is evicted, and C — the key about to be
+// needed and the one LRU throws away — is retained.
 func TestMarkovRetainsPredictedNextKey(t *testing.T) {
 	seq := []string{"A", "B", "C", "A", "B", "C", "D", "A", "B"}
 

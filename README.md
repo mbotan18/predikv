@@ -22,6 +22,9 @@ Markov-chain-based predictive eviction policy instead of standard LRU/LFU.
 - **Milestone 5 (done):** an `EvictionPolicy` interface implemented by both LRU
   and a new predictive Markov policy, selectable with `-policy lru|markov`. The
   Markov policy combines recency and prediction into a per-key score (below).
+- **Milestone 6 (done):** a benchmark harness (`benchmark/`) comparing LRU, LFU
+  and Markov across sequential / uniform / Zipfian workloads at several cache
+  sizes, reporting hit rate and latency. Results and interpretation below.
 
 ### Run it
 
@@ -48,10 +51,48 @@ go test -race ./...
 main.go            entrypoint: -port and -maxsize flags, starts the server
 protocol/          RESP request parsing (resp.go) and reply encoding (reply.go)
 store/             concurrency-safe map + Get/Set/Delete; access-sequence log
-eviction/          LRU tracker; AccessSource interface (Markov policy: M4/M5)
+eviction/          EvictionPolicy interface; LRU, LFU, and Markov policies
 server/            TCP listener, connection handling, command dispatch
+benchmark/         synthetic workloads + policy comparison harness
 docs/spec.md       the full build specification
 ```
+
+## Benchmarks
+
+Run `go run ./benchmark` (see flags with `-h`; `-csv` emits CSV). Below,
+`hit rate` is the fraction of accesses already cached, at cache sizes of
+10% / 50% / 90% of the working set (120 keys, 50k accesses, seed 1):
+
+| workload   | policy | 10%   | 50%    | 90%    |
+|------------|--------|-------|--------|--------|
+| sequential | lru    | 0.9%  | 4.9%   | 9.6%   |
+| sequential | lfu    | 9.0%  | 48.2%  | 85.8%  |
+| sequential | markov | 1.4%  | 5.4%   | **62.3%** |
+| uniform    | lru    | 10.1% | 50.0%  | 89.8%  |
+| uniform    | lfu    | 10.0% | 50.1%  | 89.8%  |
+| uniform    | markov | 10.1% | 50.0%  | 89.8%  |
+| zipfian    | lru    | 56.9% | 88.7%  | 98.3%  |
+| zipfian    | lfu    | 64.5% | 90.5%  | 98.5%  |
+| zipfian    | markov | 56.9% | 88.7%  | 98.3%  |
+
+**Honest interpretation.**
+- **Sequential** (repeated loop over the key space) is LRU's pathological
+  case: it keeps evicting the very key it is about to need, so it stays near
+  0–10%. The Markov policy predicts the run of upcoming keys and retains them,
+  beating LRU by **~6.5×** at a roomy cache (62% vs 10%). Its edge grows with
+  capacity, because it can only retain the predicted keys once enough of them
+  fit; under heavy pressure (10–50%) it can't bootstrap that set and stays close
+  to LRU. LFU also does well here — a uniform-frequency loop happens to suit its
+  frequency lock-in — so on this workload Markov clearly beats the LRU baseline
+  but not LFU.
+- **Uniform** random access has no structure to learn, so the Markov policy
+  matches LRU exactly (to the digit) — the confidence gate stops it acting on
+  noise. This is the deliberate "it should NOT win here" case.
+- **Zipfian** (some keys hot, but no order) is LFU's home turf; Markov has no
+  sequential signal to exploit and tracks LRU.
+- **Latency:** Markov is slower (single-digit to tens of µs vs ~100s of ns) —
+  its forward lookahead does real work the others don't. Hit rate is the metric
+  that matters for a cache; latency is reported for honesty.
 
 ## Design decisions (running notes)
 
@@ -84,33 +125,41 @@ docs/spec.md       the full build specification
 ### Predictive eviction scoring formula
 
 When the store is full, the Markov policy scores every cached key and evicts the
-lowest. For a key *k*, given the last two accessed keys as context:
+lowest. For a key *k*:
 
 ```
-score(k) = recency(k) + α · P(k | last-two-keys)
+score(k) = future(k) + β · recency(k)
 ```
 
-- **recency(k) ∈ [0, 1]** — the key's last-access time, normalized across the
-  currently cached keys (0 = oldest, 1 = newest). This is the LRU signal,
-  deliberately retained.
-- **P(k | context) ∈ [0, 1)** — the second-order Markov model's smoothed
-  probability that *k* is the *next* key accessed (0 if the model doesn't list
-  it). This is the predictive boost.
-- **α ≥ 0** — prediction weight, default **2.0**. Larger α lets prediction
-  override recency more aggressively.
+- **future(k) ≥ 0** — the *primary* signal. Starting from the last two accessed
+  keys, we walk the most-likely predicted path forward up to `horizon` steps
+  (following the single top continuation each step, stopping as soon as the
+  model isn't confident, i.e. the top probability drops below `minConfidence`).
+  A key first reached at step *s* scores `pathDecay^s` — so the sooner a key is
+  expected, the higher its score; keys not on the predicted path score 0.
+- **recency(k) ∈ [0, 1]** — the key's last-access time normalized across cached
+  keys (0 = oldest, 1 = newest): the LRU signal, retained as a *secondary* term.
+- **β** — recency weight (default **0.25**); `horizon` = 96, `pathDecay` = 0.9,
+  `minConfidence` = 0.4. All are documented constants in `eviction/markov_policy.go`.
+
+Why a *lookahead* and not just the single next key: retaining only the immediate
+next key can't keep a whole *run* of upcoming keys resident, so it collapses to
+LRU as soon as more than one upcoming key has been evicted. Walking the path a
+few steps ahead lets the policy hold the block it is about to need — which is
+what actually beats LRU on loops.
 
 Two rules keep it robust:
 
 1. **The most-recently-used key is never a candidate** — evicting the key you
    just touched would break the basic LRU guarantee, so it is excluded.
-2. **Recency is always kept** (never prediction-only). On cold start / novel
-   keys the model returns a near-uniform distribution, which adds the same
-   constant to every key and cannot re-rank them — so the policy gracefully
-   degrades to plain LRU exactly when prediction has nothing to say.
+2. **Recency is always kept** (never prediction-only). On cold start, and for any
+   context the model can't predict confidently, the lookahead stops immediately
+   and `future(k)` is 0 for everyone — so recency decides and the policy degrades
+   gracefully to plain LRU exactly when prediction has nothing to say.
 
-Worked example (why it beats LRU on structured traffic): after the access
-stream `A B C A B C D A B`, the context is `(A,B)`, which the model has learned
-is followed by `C`. But `C` is also the least-recently-used cached key, so plain
-LRU would evict `C` — right before it is about to be requested again. The Markov
-score rescues it: `score(C) = 0 + 2·0.5 = 1.0`, while the unpredicted `D` scores
-`0.33` and is evicted instead.
+Worked example: after `A B C A B C D A B`, the lookahead from context `(A,B)`
+walks the learned cycle `→C→A→B…`, giving `future(C)=1.0, future(A)=0.9`, while
+the one-off `D` gets `future(D)=0`. With `β=0.25` and recency `C=0, A=0.667,
+D=0.333`: `score(C)=1.0`, `score(A)=1.07`, `score(D)=0.083` → **D is evicted and
+C is retained**, even though `C` is the least-recently-used key that plain LRU
+would have thrown away right before it is needed again.
