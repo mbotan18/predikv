@@ -1,10 +1,6 @@
 # predikv
 
-An in-memory key-value store in Go that speaks the Redis wire protocol, but
-replaces the usual LRU/LFU eviction with a **Markov-chain predictor**: it learns
-the *sequence* in which keys are accessed and keeps the ones it expects to be
-needed next, instead of just the most-recently or most-frequently used.
-
+Redis-inspired, but with a Markov chain algorithm replacing the standard LRU/LSI cache eviction policy: It remembers the order of access for the keys and holds on to the ones it thinks it will need to use next, instead of the ones it has used most recently or frequently.
 ```
 $ redis-cli -p 6380 SET user:42 alice
 OK
