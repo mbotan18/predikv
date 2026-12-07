@@ -8,15 +8,7 @@ $ redis-cli -p 6380 GET user:42
 "alice"
 ```
 
-**Why it's interesting.** Standard caches evict on recency (LRU) or frequency
-(LFU) alone — they have no model of *what comes next*. predikv models the access
-stream as a second-order Markov chain (learning `P(next key | last two keys)`)
-and uses it to weight eviction toward keys with low predicted future access. On
-sequential/looping workloads — where LRU is pathologically bad — this beats the
-LRU baseline by ~6.5× (see [Benchmarks](#benchmarks)). It's a direct reuse of
-the n-gram transition-matrix method from my text-generation dissertation:
-there the tokens were words and the model predicted the next word; here the
-tokens are cache keys and it predicts the next access.
+**Why it’s interesting.** Traditional caches evict based on recency (LRU) or frequency (LFU) — there’s no idea about *what happens next*. predikv predicts the cache access stream using a second-order Markov chain (`P(next key | last two keys)`), which is used to prioritize eviction of keys with lower predictions for future access. On sequential/looping access patterns — which are pathologically awful for LRU — this is an improvement of ~6.5× compared to the LRU baseline (see [Benchmarks](#benchmarks)). It’s essentially a direct re-purposing of the n-gram transition matrix technique from my text generation dissertation: there the tokens were words and the prediction was of the next word.
 
 ---
 
@@ -64,17 +56,10 @@ that the Markov policy learns from.
 
 ## How the Markov eviction works (in plain language)
 
-Think of key accesses as a sentence: `A B C A B C D ...`. A **Markov chain**
-predicts the next "word" from the last few. predikv uses a **second-order**
-chain — it conditions on the **last two keys** — and counts, online, how often
-each key follows each pair. Given you just accessed `A` then `B`, it can say
-"`C` almost always comes next."
+A sequence of accesses can be viewed as `A B C A B C D...` . The idea of a **Markov chain** is to predict the next "word" based on some previous words. The policy predikv uses the **second-order** Markov chain — it depends on the **last two** keys and  counts (online) how often each key appears after each such combination. If you just  
+accessed `A` followed by `B`, it can tell you "`C` almost always comes next".
 
-When the cache is full and something must go, the policy scores each cached key
-by **how soon it expects to need it** (walking the predicted path a few steps
-ahead) blended with a bit of plain recency, and evicts the lowest. So it will
-*keep* a key it's about to need even if that key is the oldest one present —
-exactly the key LRU would have thrown away.
+In case of overflow and eviction, the key selection criterion for predikv is to evaluate how **soon** the algorithm expects the access to it (by traversing the path predicted by the model for a few accesses ahead) and mix it with simple recency. Therefore, it *retains* a key that is going to be needed shortly even if it happens to be the oldest one.
 
 Two ideas are borrowed straight from n-gram language modelling (the dissertation
 link):
@@ -145,55 +130,19 @@ of the working set (120 keys, 50k accesses, seed 1):
 
 **Honest interpretation — where it wins, where it doesn't, and why:**
 
-- **Sequential** (a repeating loop over the key space) is LRU's *pathological*
-  case: it keeps evicting the very key it is about to need, so it stays near
-  0–10%. Markov predicts the run of upcoming keys and retains them, beating LRU
-  by **~6.5×** at a roomy cache (62% vs 10%). Its edge grows with capacity: it
-  can only hold the predicted run once enough of it fits, so under heavy pressure
-  (10–50%) it can't bootstrap and stays close to LRU. LFU *also* does well here —
-  a uniform-frequency loop happens to suit its frequency lock-in — so Markov
-  clearly beats the **LRU baseline** on this workload, but not LFU.
-- **Uniform** random access has no structure to learn, so Markov matches LRU *to
-  the digit*. This is the deliberate "it should **not** win here" case — a
-  benchmark that only showed favourable workloads wouldn't be credible.
-- **Zipfian** (some keys hot, but no order) is LFU's home turf; Markov has no
-  sequential signal to exploit and tracks LRU.
-- **Latency:** Markov is slower (µs vs ~100s of ns) — its forward lookahead does
-  real work the others don't. For a cache, hit rate is the metric that matters;
-  latency is reported for honesty.
-
+- **Sequential** (repeated loop over the key space): this is the worst-case scenario for LRU, as it always evicts the key it is going to use next, hence staying around  0-10%. Markov predicts the key sequence that comes next and keeps them, thus performing ~**6.5× better than LRU** when having a spacious cache (62% vs 10%). The more space is available, the better it performs since it requires enough space to store the sequence before predicting the next one. Under memory pressure (10-50%), it cannot start itself and remains close to LRU. LFU also performs **well in this scenario** since a uniformly distributed sequence matches its behavior; hence, Markov outperforms LRU but not LFU.
+- **Uniform** distribution has nothing to learn about, so Markov equals LRU *on the digits*. This is the explicit "it **shouldn't** win here" case — an unfair benchmark wouldn't have made sense otherwise.
+- **Zipfian** (hot keys, but unordered) is where LFU shines, with Markov lacking a sequence and following LRU.
+- **Latency:** Markov is slower (µs versus ~100ns) — it does something useful, while others just sit there. It's the hit-rate that matters for cache performance; latency is given out of fairness.
 ## Design decisions and trade-offs
 
-**Locking: a single `sync.Mutex`** (not `RWMutex`, not a sharded map). Even a
-`GET` mutates shared state — it updates the recency/eviction bookkeeping — so an
-`RWMutex`'s concurrent-reader benefit never applies. And eviction *and*
-prediction are **global** across all keys; a sharded map would fragment both the
-LRU ordering and the Markov access sequence. The trade-off is that every
-operation serialises on one lock, so under very high contention this lock is the
-throughput ceiling; the documented next step would be sharding the value map
-while keeping one global lock for the access log the predictor needs.
+**Locking:** Single `sync.Mutex` (not `RWMutex`, not sharded map). Every `GET` modifies the shared state, so even in case of `RWMutex`, the advantage of multiple concurrent readers does not come into picture. Eviction **AND** Prediction are done **GLOBALLY**, that means across all the keys. Using a sharded map will disrupt the LRU order and Markov sequence for access. What it means is that every operation will serialize on this single lock and hence the limit of contention becomes this single lock only. Next step in documentation is to shard value map but keep single global lock for access log.
 
-**RESP parsing uses a buffered reader, not `bufio.Scanner`.** RESP frames a
-bulk string as a length prefix (`$3\r\n`) followed by exactly that many raw
-bytes — which may themselves contain `\r\n`. A line-oriented `Scanner` would
-split in the wrong place on binary-safe values. TCP also doesn't preserve
-message boundaries, so a single `Read` may return half a command or one and a
-half. Wrapping the connection in a `bufio.Reader` lets the parser ask for
-logical units (`ReadString('\n')` for headers, `io.ReadFull` for the exact
-payload length), refilling from the socket transparently.
+**BufferedReader is used by RESP parsers, not `bufio.Scanner`.** In RESP framing, the bulk string is represented by length-prefixed (`$3\r\n`) data, where those many bytes could be binary-safe data, including `\r\n`. `Scanner`, designed for lines, will split at the wrong boundary. TCP does not guarantee message boundaries; a single call to `Read()` can return part of one message or more than one message. By wrapping the connection in a `bufio.Reader`, the parser can request logical chunks (`ReadString()`, `io.ReadFull()`), getting data from the underlying socket as needed.
 
-**Second-order Markov chain** (context = last two keys), not first- or
-higher-order. It's the bias/variance sweet spot: it captures real sequential
-structure (`A→B→C`) that a first-order chain can't, without the `vocab^order`
-state-space blow-up and data sparsity of third-order and beyond, where most
-contexts are seen too rarely to estimate.
+**Second-order Markov chain** (context = previous two keys). Not first-order or higher order. It is the goldilocks model, capturing real-world structure (`A→B→C`), which a first-order chain can’t, without the “data explosion” problem of third-order chains and above, wherein most contexts will never be seen again.
 
-**Laplace (add-one) smoothing** with back-off. The raw estimate `count/total`
-assigns probability *exactly zero* to any transition never seen — too confident
-from limited data, and brittle. Add-one — `(count+1)/(total+V)` — reserves a
-little mass for the unseen, so nothing is impossible; unseen two-key contexts
-back off to the one-key model, then to a uniform floor.
-
+Laplace (Add-One) Smoothing With Back-off. “Count/Total” raw estimate gives *zero probability* to all unknown transitions — overly confident from sparse data and easily broken. Add-one: `(count+1)/(total+V)` leaves a small part for the unknowns; no transition can be impossible; unknown two-key transitions are backed-off to one-key, to a uniform distribution.
 **Eviction scoring formula.** When full, the Markov policy evicts the
 lowest-scoring cached key:
 
@@ -211,14 +160,7 @@ score(k) = future(k) + β · recency(k)
 - Constants (in `eviction/markov_policy.go`): `β = 0.25`, `horizon = 96`,
   `pathDecay = 0.9`, `minConfidence = 0.4`.
 
-Two rules make it robust: the **most-recently-used key is never a candidate**
-(evicting what you just touched would break LRU's basic guarantee), and
-**recency is always kept** — never predict-only — so on cold start or an unknown
-context (where `future` is 0 for everyone) the policy degrades gracefully to
-plain LRU. *Why a lookahead and not just the single next key:* retaining only
-the immediate next key can't hold a whole *run* of upcoming keys, so it collapses
-to LRU as soon as more than one upcoming key has been evicted — which is exactly
-what the benchmark showed before the horizon was added.
+It has two properties that make the algorithm robust: first, the **most recently used key is never considered**, since otherwise LRU’s core property would be violated; second, recency **is always preserved**, since never predicting anything would degrade the policy into pure LRU in case of cold start and any unknown context, where `future` = 0 for all users. Why lookahead instead of just the **next key:** keeping track of just the next key will not allow maintaining even a *single run of future keys*, making the whole policy degenerate into LRU as soon as more than one future key is evicted.
 
 Worked example: after `A B C A B C D A B`, the lookahead from context `(A,B)`
 walks the learned cycle `→C→A→B…`, giving `future(C)=1.0, future(A)=0.9`, while
@@ -241,7 +183,4 @@ docs/spec.md       the full build specification
 
 ## Scope
 
-In scope: a concurrent RESP2 subset (`GET`/`SET`/`DEL`/`PING`), online Markov
-learning, predictive eviction, and a reproducible benchmark. Deliberately out of
-scope (it's a focused portfolio project, not a Redis replacement): persistence,
-clustering/sharding, full RESP3, and auth/TLS.
+In scope: a concurrent RESP2 subset (GET / SET / DEL / PING), online Markov learning, eviction prediction, and a reproducible benchmark. Not in scope (focused portfolio project, not a redis clone): persistence, sharding, full RESP3, and auth/TLS.
